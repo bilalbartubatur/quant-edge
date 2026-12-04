@@ -1,0 +1,58 @@
+
+name: QUANT EDGE Paper Trading
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "7 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quant-edge-paper-trading
+  cancel-in-progress: false
+
+jobs:
+  paper-trading:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Restore paper trading state
+        uses: actions/cache/restore@v4
+        with:
+          path: data/
+          key: quant-edge-state-${{ github.run_id }}
+          restore-keys: |
+            quant-edge-state-
+
+      - name: Run paper trading
+        env:
+          EXCHANGE_ID: ${{ vars.EXCHANGE_ID }}
+          SYMBOLS: ${{ vars.SYMBOLS }}
+          PAPER_MODE: "true"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python main.py --mode paper
+
+      - name: Save paper trading state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data/
+          key: quant-edge-state-${{ github.run_id }}
