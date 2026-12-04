@@ -1,52 +1,84 @@
-
 from __future__ import annotations
 
 import os
 import json
-import time
 import argparse
 import logging
 from pathlib import Path
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import ccxt
 import pandas as pd
 import numpy as np
-import requests
 
 
 # ============================================================
 # QUANT EDGE — PAPER TRADING ONLY
+# Telegram completely removed.
+# No real exchange orders are implemented.
 # ============================================================
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+def env_float(name: str, default: float) -> float:
+    value = os.getenv(name, "").strip()
+    return float(value) if value else default
+
+
+def env_int(name: str, default: int) -> int:
+    value = os.getenv(name, "").strip()
+    return int(value) if value else default
+
 
 @dataclass
 class Config:
-    exchange_id: str = os.getenv("EXCHANGE_ID", "").strip() or "binanceusdm"
-    symbols: tuple = tuple(
-        x.strip() for x in os.getenv(
-            "SYMBOLS",
-            "BTC/USDT:USDT,ETH/USDT:USDT,SOL/USDT:USDT"
-        ).split(",") if x.strip()
+
+    exchange_id: str = (
+        os.getenv("EXCHANGE_ID", "").strip() or "binanceusdm"
     )
 
-    capital: float = float(os.getenv("INITIAL_CAPITAL", "10000") or 10000)
-    risk: float = float(os.getenv("RISK_PER_TRADE", "0.01") or 0.01)
-    max_positions: int = int(os.getenv("MAX_OPEN_POSITIONS", "2") or 2)
-    max_leverage: float = float(os.getenv("MAX_LEVERAGE", "3") or 3)
+    symbols: tuple = tuple(
+        symbol.strip()
+        for symbol in os.getenv(
+            "SYMBOLS",
+            "BTC/USDT:USDT,ETH/USDT:USDT,SOL/USDT:USDT"
+        ).split(",")
+        if symbol.strip()
+    )
 
-    daily_loss_limit: float = float(os.getenv("DAILY_LOSS_LIMIT", "0.03") or 0.03)
-    max_drawdown: float = float(os.getenv("MAX_DRAWDOWN", "0.12") or 0.12)
+    capital: float = env_float("INITIAL_CAPITAL", 10000.0)
+    risk: float = env_float("RISK_PER_TRADE", 0.01)
 
-    stop_atr: float = float(os.getenv("ATR_STOP_MULTIPLIER", "2") or 2)
-    target_atr: float = float(os.getenv("ATR_TAKE_PROFIT_MULTIPLIER", "3.5") or 3.5)
+    max_positions: int = env_int("MAX_OPEN_POSITIONS", 2)
+    max_leverage: float = env_float("MAX_LEVERAGE", 3.0)
 
-    fee: float = float(os.getenv("TAKER_FEE", "0.0005") or 0.0005)
-    slippage: float = float(os.getenv("SLIPPAGE", "0.0003") or 0.0003)
+    daily_loss_limit: float = env_float(
+        "DAILY_LOSS_LIMIT", 0.03
+    )
 
-    state_file: str = os.getenv("STATE_FILE", "").strip() or "data/paper_state.json"
-    telegram_token: str = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    telegram_chat: str = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    max_drawdown: float = env_float(
+        "MAX_DRAWDOWN", 0.12
+    )
+
+    stop_atr: float = env_float(
+        "ATR_STOP_MULTIPLIER", 2.0
+    )
+
+    target_atr: float = env_float(
+        "ATR_TAKE_PROFIT_MULTIPLIER", 3.5
+    )
+
+    fee: float = env_float("TAKER_FEE", 0.0005)
+    slippage: float = env_float("SLIPPAGE", 0.0003)
+
+    state_file: str = (
+        os.getenv("STATE_FILE", "").strip()
+        or "data/paper_state.json"
+    )
 
 
 # ============================================================
@@ -62,54 +94,56 @@ log = logging.getLogger("QUANT_EDGE")
 
 
 # ============================================================
-# STATE
+# STATE MANAGEMENT
 # ============================================================
 
 class State:
 
-    def __init__(self, config):
+    def __init__(self, config: Config):
 
         self.path = Path(config.state_file)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(
+            parents=True,
+            exist_ok=True
+        )
 
         self.data = self.load(config.capital)
 
-    def load(self, capital):
+    @staticmethod
+    def initial_state(capital: float):
+
+        today = datetime.now(
+            timezone.utc
+        ).date().isoformat()
+
+        return {
+            "cash": capital,
+            "equity": capital,
+            "peak_equity": capital,
+            "daily_start_equity": capital,
+            "current_day": today,
+            "positions": {},
+            "trades": [],
+            "equity_curve": [],
+            "last_processed": {},
+            "consecutive_losses": 0
+        }
+
+    def load(self, capital: float):
 
         if not self.path.exists():
-
-            today = datetime.now(timezone.utc).date().isoformat()
-
-            return {
-                "cash": capital,
-                "equity": capital,
-                "peak_equity": capital,
-                "daily_start_equity": capital,
-                "current_day": today,
-                "positions": {},
-                "trades": [],
-                "equity_curve": [],
-                "last_processed": {},
-                "consecutive_losses": 0
-            }
+            return self.initial_state(capital)
 
         try:
 
-            with self.path.open("r", encoding="utf-8") as f:
-                data = json.load(f)
+            with self.path.open(
+                "r",
+                encoding="utf-8"
+            ) as file:
 
-            defaults = {
-                "cash": capital,
-                "equity": capital,
-                "peak_equity": capital,
-                "daily_start_equity": capital,
-                "current_day": datetime.now(timezone.utc).date().isoformat(),
-                "positions": {},
-                "trades": [],
-                "equity_curve": [],
-                "last_processed": {},
-                "consecutive_losses": 0
-            }
+                data = json.load(file)
+
+            defaults = self.initial_state(capital)
 
             for key, value in defaults.items():
                 data.setdefault(key, value)
@@ -119,69 +153,51 @@ class State:
         except Exception as exc:
 
             raise RuntimeError(
-                f"Paper state could not be loaded safely: {exc}"
+                f"Paper state could not be loaded: {exc}"
             )
 
     def save(self):
 
-        temp = self.path.with_suffix(".tmp")
+        self.data["trades"] = (
+            self.data["trades"][-10000:]
+        )
 
-        with temp.open("w", encoding="utf-8") as f:
+        self.data["equity_curve"] = (
+            self.data["equity_curve"][-20000:]
+        )
 
-            json.dump(self.data, f, indent=2)
+        temporary_path = self.path.with_suffix(".tmp")
 
-        os.replace(temp, self.path)
+        with temporary_path.open(
+            "w",
+            encoding="utf-8"
+        ) as file:
 
-
-# ============================================================
-# TELEGRAM
-# ============================================================
-
-class Telegram:
-
-    def __init__(self, config):
-
-        self.token = config.telegram_token
-        self.chat = config.telegram_chat
-
-    def send(self, message):
-
-        if not self.token or not self.chat:
-
-            log.info("Telegram disabled: credentials missing")
-            return False
-
-        try:
-
-            response = requests.post(
-                f"https://api.telegram.org/bot{self.token}/sendMessage",
-                json={
-                    "chat_id": self.chat,
-                    "text": message,
-                    "disable_web_page_preview": True
-                },
-                timeout=15
+            json.dump(
+                self.data,
+                file,
+                indent=2
             )
 
-            response.raise_for_status()
-
-            return bool(response.json().get("ok"))
-
-        except Exception as exc:
-
-            log.error("Telegram error: %s", exc)
-            return False
+        os.replace(
+            temporary_path,
+            self.path
+        )
 
 
 # ============================================================
-# EXCHANGE DATA
+# MARKET DATA
 # ============================================================
 
 class Market:
 
-    def __init__(self, config):
+    def __init__(self, config: Config):
 
-        exchange_class = getattr(ccxt, config.exchange_id, None)
+        exchange_class = getattr(
+            ccxt,
+            config.exchange_id,
+            None
+        )
 
         if exchange_class is None:
 
@@ -204,10 +220,15 @@ class Market:
             if symbol not in self.exchange.markets:
 
                 raise ValueError(
-                    f"Symbol not available on exchange: {symbol}"
+                    f"Symbol unavailable: {symbol}"
                 )
 
-    def candles(self, symbol, timeframe, limit=400):
+    def candles(
+        self,
+        symbol: str,
+        timeframe: str,
+        limit: int = 400
+    ) -> pd.DataFrame:
 
         rows = self.exchange.fetch_ohlcv(
             symbol,
@@ -215,7 +236,12 @@ class Market:
             limit=limit
         )
 
-        df = pd.DataFrame(
+        if not rows:
+            raise ValueError(
+                f"No candle data for {symbol}"
+            )
+
+        frame = pd.DataFrame(
             rows,
             columns=[
                 "timestamp",
@@ -227,83 +253,113 @@ class Market:
             ]
         )
 
-        df["timestamp"] = pd.to_datetime(
-            df["timestamp"],
+        frame["timestamp"] = pd.to_datetime(
+            frame["timestamp"],
             unit="ms",
             utc=True
         )
 
-        df.set_index("timestamp", inplace=True)
+        frame.set_index(
+            "timestamp",
+            inplace=True
+        )
 
-        df = df[~df.index.duplicated(keep="last")]
-        df = df.sort_index()
+        frame = frame[
+            ~frame.index.duplicated(keep="last")
+        ]
 
-        # Exclude the currently forming candle.
-        if len(df) > 1:
-            df = df.iloc[:-1]
+        frame.sort_index(inplace=True)
 
-        if len(df) < 100:
-            raise ValueError("Insufficient candle history")
+        # Ignore the candle that is still forming.
+        if len(frame) > 1:
+            frame = frame.iloc[:-1]
 
-        return df.astype(float)
+        if len(frame) < 100:
+            raise ValueError(
+                f"Insufficient history for {symbol}"
+            )
 
-    def price(self, symbol):
+        return frame.astype(float)
+
+    def price(self, symbol: str) -> float:
 
         ticker = self.exchange.fetch_ticker(symbol)
 
-        value = ticker.get("last")
+        last = ticker.get("last")
 
-        if value is None or value <= 0:
-            raise ValueError(f"Invalid ticker for {symbol}")
+        if last is None or float(last) <= 0:
+            raise ValueError(
+                f"Invalid market price: {symbol}"
+            )
 
-        return float(value)
+        return float(last)
 
 
 # ============================================================
-# INDICATORS
+# TECHNICAL INDICATORS
 # ============================================================
 
-def indicators(df):
+def indicators(frame: pd.DataFrame) -> pd.DataFrame:
 
-    d = df.copy()
+    data = frame.copy()
 
-    d["ema20"] = d.close.ewm(span=20, adjust=False).mean()
-    d["ema50"] = d.close.ewm(span=50, adjust=False).mean()
-    d["ema200"] = d.close.ewm(span=200, adjust=False).mean()
+    data["ema20"] = data["close"].ewm(
+        span=20,
+        adjust=False
+    ).mean()
 
-    previous = d.close.shift(1)
+    data["ema50"] = data["close"].ewm(
+        span=50,
+        adjust=False
+    ).mean()
 
-    tr = pd.concat([
-        d.high - d.low,
-        (d.high - previous).abs(),
-        (d.low - previous).abs()
-    ], axis=1).max(axis=1)
+    data["ema200"] = data["close"].ewm(
+        span=200,
+        adjust=False
+    ).mean()
 
-    d["atr"] = tr.ewm(
+    previous_close = data["close"].shift(1)
+
+    true_range = pd.concat(
+        [
+            data["high"] - data["low"],
+            (data["high"] - previous_close).abs(),
+            (data["low"] - previous_close).abs()
+        ],
+        axis=1
+    ).max(axis=1)
+
+    data["atr"] = true_range.ewm(
         alpha=1 / 14,
         adjust=False
     ).mean()
 
-    delta = d.close.diff()
+    delta = data["close"].diff()
 
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
+    gains = delta.clip(lower=0)
+    losses = -delta.clip(upper=0)
 
-    avg_gain = gain.ewm(
+    average_gain = gains.ewm(
         alpha=1 / 14,
         adjust=False
     ).mean()
 
-    avg_loss = loss.ewm(
+    average_loss = losses.ewm(
         alpha=1 / 14,
         adjust=False
     ).mean()
 
-    rs = avg_gain / avg_loss.replace(0, np.nan)
+    relative_strength = (
+        average_gain /
+        average_loss.replace(0, np.nan)
+    )
 
-    d["rsi"] = 100 - (100 / (1 + rs))
+    data["rsi"] = (
+        100 -
+        (100 / (1 + relative_strength))
+    )
 
-    return d
+    return data
 
 
 # ============================================================
@@ -313,50 +369,57 @@ def indicators(df):
 class Strategy:
 
     @staticmethod
-    def signal(df4, df1):
+    def signal(
+        frame_4h: pd.DataFrame,
+        frame_1h: pd.DataFrame
+    ):
 
-        a = indicators(df4)
-        b = indicators(df1)
+        macro_data = indicators(frame_4h)
+        entry_data = indicators(frame_1h)
 
-        macro = a.iloc[-1]
-        current = b.iloc[-1]
-        previous = b.iloc[-2]
+        macro = macro_data.iloc[-1]
+        current = entry_data.iloc[-1]
+        previous = entry_data.iloc[-2]
 
-        if not np.isfinite(current.atr) or current.atr <= 0:
+        if (
+            not np.isfinite(current["atr"])
+            or current["atr"] <= 0
+            or not np.isfinite(current["rsi"])
+        ):
             return None
 
         long_macro = (
-            macro.close > macro.ema200
-            and macro.ema50 > macro.ema200
-            and macro.ema20 > macro.ema50
+            macro["close"] > macro["ema200"]
+            and macro["ema50"] > macro["ema200"]
+            and macro["ema20"] > macro["ema50"]
         )
 
         short_macro = (
-            macro.close < macro.ema200
-            and macro.ema50 < macro.ema200
-            and macro.ema20 < macro.ema50
+            macro["close"] < macro["ema200"]
+            and macro["ema50"] < macro["ema200"]
+            and macro["ema20"] < macro["ema50"]
         )
 
         long_entry = (
             long_macro
-            and current.close > current.ema20
-            and previous.close <= previous.ema20
-            and 45 <= current.rsi <= 70
+            and current["close"] > current["ema20"]
+            and previous["close"] <= previous["ema20"]
+            and 45 <= current["rsi"] <= 70
         )
 
         short_entry = (
             short_macro
-            and current.close < current.ema20
-            and previous.close >= previous.ema20
-            and 30 <= current.rsi <= 55
+            and current["close"] < current["ema20"]
+            and previous["close"] >= previous["ema20"]
+            and 30 <= current["rsi"] <= 55
         )
 
         if long_entry:
 
             return {
                 "side": "LONG",
-                "price": float(current.close),
-                "atr": float(current.atr),
+                "price": float(current["close"]),
+                "atr": float(current["atr"]),
                 "strategy": "4H_TREND_1H_PULLBACK"
             }
 
@@ -364,8 +427,8 @@ class Strategy:
 
             return {
                 "side": "SHORT",
-                "price": float(current.close),
-                "atr": float(current.atr),
+                "price": float(current["close"]),
+                "atr": float(current["atr"]),
                 "strategy": "4H_TREND_1H_PULLBACK"
             }
 
@@ -373,216 +436,350 @@ class Strategy:
 
 
 # ============================================================
-# PAPER ENGINE
+# PAPER TRADING ENGINE
 # ============================================================
 
 class PaperEngine:
 
-    def __init__(self, config):
+    def __init__(self, config: Config):
 
-        self.c = config
+        self.config = config
         self.state = State(config)
         self.market = Market(config)
-        self.telegram = Telegram(config)
 
-    def equity(self, prices):
+    # --------------------------------------------------------
+    # EQUITY
+    # --------------------------------------------------------
 
-        cash = self.state.data["cash"]
+    def calculate_equity(self, prices: dict) -> float:
 
-        unrealized = 0.0
+        data = self.state.data
 
-        for symbol, pos in self.state.data["positions"].items():
+        equity = data["cash"]
 
-            price = prices.get(symbol, pos["entry"])
+        for symbol, position in data["positions"].items():
 
-            if pos["side"] == "LONG":
+            price = prices.get(
+                symbol,
+                position["entry"]
+            )
 
-                unrealized += (
-                    price - pos["entry"]
-                ) * pos["qty"]
+            if position["side"] == "LONG":
+
+                unrealized = (
+                    price - position["entry"]
+                ) * position["qty"]
 
             else:
 
-                unrealized += (
-                    pos["entry"] - price
-                ) * pos["qty"]
+                unrealized = (
+                    position["entry"] - price
+                ) * position["qty"]
 
-        return cash + unrealized
+            equity += unrealized
 
-    def protections(self):
+        return equity
 
-        s = self.state.data
+    # --------------------------------------------------------
+    # RISK PROTECTION
+    # --------------------------------------------------------
 
-        today = datetime.now(timezone.utc).date().isoformat()
+    def protections_active(self) -> bool:
 
-        if s["current_day"] != today:
+        data = self.state.data
 
-            s["current_day"] = today
-            s["daily_start_equity"] = s["equity"]
+        today = datetime.now(
+            timezone.utc
+        ).date().isoformat()
 
-        if s["equity"] <= s["daily_start_equity"] * (
-            1 - self.c.daily_loss_limit
-        ):
+        if data["current_day"] != today:
+
+            data["current_day"] = today
+
+            data["daily_start_equity"] = data["equity"]
+
+        daily_floor = (
+            data["daily_start_equity"]
+            * (1 - self.config.daily_loss_limit)
+        )
+
+        drawdown_floor = (
+            data["peak_equity"]
+            * (1 - self.config.max_drawdown)
+        )
+
+        if data["equity"] <= daily_floor:
+
+            log.warning(
+                "Daily loss limit reached. New entries disabled."
+            )
 
             return False
 
-        if s["equity"] <= s["peak_equity"] * (
-            1 - self.c.max_drawdown
-        ):
+        if data["equity"] <= drawdown_floor:
+
+            log.warning(
+                "Maximum drawdown reached. New entries disabled."
+            )
 
             return False
 
         return True
 
-    def open_position(self, symbol, signal):
+    # --------------------------------------------------------
+    # POSITION SIZING
+    # --------------------------------------------------------
 
-        s = self.state.data
+    def calculate_position_size(
+        self,
+        price: float,
+        atr: float
+    ):
 
-        if symbol in s["positions"]:
+        data = self.state.data
+
+        stop_distance = (
+            atr * self.config.stop_atr
+        )
+
+        if stop_distance <= 0:
+            return 0.0
+
+        risk_amount = (
+            data["equity"] * self.config.risk
+        )
+
+        quantity_by_risk = (
+            risk_amount / stop_distance
+        )
+
+        max_notional = (
+            data["equity"]
+            * self.config.max_leverage
+        )
+
+        quantity_by_leverage = (
+            max_notional / price
+        )
+
+        quantity = min(
+            quantity_by_risk,
+            quantity_by_leverage
+        )
+
+        return max(0.0, quantity)
+
+    # --------------------------------------------------------
+    # OPEN POSITION
+    # --------------------------------------------------------
+
+    def open_position(
+        self,
+        symbol: str,
+        signal: dict
+    ):
+
+        data = self.state.data
+
+        if symbol in data["positions"]:
             return
 
-        if len(s["positions"]) >= self.c.max_positions:
+        if len(data["positions"]) >= self.config.max_positions:
             return
 
-        if not self.protections():
+        if not self.protections_active():
             return
 
         price = signal["price"]
         atr = signal["atr"]
         side = signal["side"]
 
-        stop_distance = atr * self.c.stop_atr
-
-        if stop_distance <= 0:
-            return
-
-        risk_cash = s["equity"] * self.c.risk
-
-        qty = risk_cash / stop_distance
-
-        max_notional = (
-            s["equity"] * self.c.max_leverage
+        quantity = self.calculate_position_size(
+            price,
+            atr
         )
 
-        qty = min(
-            qty,
-            max_notional / price
+        if quantity <= 0:
+            return
+
+        notional = quantity * price
+
+        margin = (
+            notional / self.config.max_leverage
         )
 
-        notional = qty * price
+        entry_fee = (
+            notional * self.config.fee
+        )
 
-        margin = notional / self.c.max_leverage
-
-        fee = notional * self.c.fee
-
-        if margin + fee > s["cash"]:
+        if margin + entry_fee > data["cash"]:
             return
+
+        stop_distance = (
+            atr * self.config.stop_atr
+        )
 
         if side == "LONG":
 
-            entry = price * (1 + self.c.slippage)
+            entry = (
+                price * (1 + self.config.slippage)
+            )
+
             stop = entry - stop_distance
-            target = entry + atr * self.c.target_atr
+
+            target = (
+                entry
+                + atr * self.config.target_atr
+            )
+
+        elif side == "SHORT":
+
+            entry = (
+                price * (1 - self.config.slippage)
+            )
+
+            stop = entry + stop_distance
+
+            target = (
+                entry
+                - atr * self.config.target_atr
+            )
 
         else:
+            return
 
-            entry = price * (1 - self.c.slippage)
-            stop = entry + stop_distance
-            target = entry - atr * self.c.target_atr
+        # Recalculate notional using actual simulated entry.
+        notional = quantity * entry
+        margin = notional / self.config.max_leverage
+        entry_fee = notional * self.config.fee
 
-        qty = notional / price
+        if margin + entry_fee > data["cash"]:
+            return
 
-        s["cash"] -= fee
+        data["cash"] -= entry_fee
 
-        s["positions"][symbol] = {
+        data["positions"][symbol] = {
             "symbol": symbol,
             "side": side,
             "entry": entry,
-            "qty": qty,
+            "qty": quantity,
             "notional": notional,
             "margin": margin,
             "stop": stop,
             "target": target,
             "atr": atr,
-            "fee": fee,
-            "opened_at": datetime.now(timezone.utc).isoformat(),
+            "entry_fee": entry_fee,
+            "opened_at": datetime.now(
+                timezone.utc
+            ).isoformat(),
             "strategy": signal["strategy"]
         }
 
-        message = (
-            f"QUANT EDGE PAPER ENTRY\n"
-            f"{symbol}\n"
-            f"{side}\n"
-            f"Entry: {entry:.4f}\n"
-            f"Stop: {stop:.4f}\n"
-            f"Target: {target:.4f}\n"
-            f"Notional: {notional:.2f} USDT"
+        log.info(
+            "PAPER ENTRY | %s | %s | Entry %.4f | "
+            "Stop %.4f | Target %.4f | Qty %.6f",
+            symbol,
+            side,
+            entry,
+            stop,
+            target,
+            quantity
         )
 
-        log.info(message)
-        self.telegram.send(message)
+    # --------------------------------------------------------
+    # CLOSE POSITION
+    # --------------------------------------------------------
 
-    def close_position(self, symbol, price, reason):
+    def close_position(
+        self,
+        symbol: str,
+        price: float,
+        reason: str
+    ):
 
-        s = self.state.data
+        data = self.state.data
 
-        pos = s["positions"].get(symbol)
+        position = data["positions"].get(symbol)
 
-        if not pos:
+        if position is None:
             return
 
-        side = pos["side"]
-        qty = pos["qty"]
+        side = position["side"]
+        quantity = position["qty"]
 
         if side == "LONG":
 
-            exit_price = price * (1 - self.c.slippage)
-            gross = (exit_price - pos["entry"]) * qty
+            exit_price = (
+                price * (1 - self.config.slippage)
+            )
+
+            gross_pnl = (
+                exit_price - position["entry"]
+            ) * quantity
 
         else:
 
-            exit_price = price * (1 + self.c.slippage)
-            gross = (pos["entry"] - exit_price) * qty
+            exit_price = (
+                price * (1 + self.config.slippage)
+            )
 
-        exit_fee = exit_price * qty * self.c.fee
+            gross_pnl = (
+                position["entry"] - exit_price
+            ) * quantity
 
-        net = gross - pos["fee"] - exit_fee
-
-        # Return reserved margin and realized PnL.
-        s["cash"] += pos["margin"] + gross - exit_fee
-
-        trade = {
-            **pos,
-            "exit": exit_price,
-            "gross_pnl": gross,
-            "net_pnl": net,
-            "exit_fee": exit_fee,
-            "reason": reason,
-            "closed_at": datetime.now(timezone.utc).isoformat()
-        }
-
-        s["trades"].append(trade)
-
-        if net < 0:
-            s["consecutive_losses"] += 1
-        else:
-            s["consecutive_losses"] = 0
-
-        del s["positions"][symbol]
-
-        message = (
-            f"QUANT EDGE PAPER EXIT\n"
-            f"{symbol}\n"
-            f"Reason: {reason}\n"
-            f"Net PnL: {net:.2f} USDT"
+        exit_fee = (
+            exit_price * quantity * self.config.fee
         )
 
-        log.info(message)
-        self.telegram.send(message)
+        net_pnl = (
+            gross_pnl
+            - position["entry_fee"]
+            - exit_fee
+        )
 
-    def manage_positions(self, prices):
+        data["cash"] += (
+            position["margin"]
+            + gross_pnl
+            - exit_fee
+        )
 
-        for symbol, pos in list(
+        trade = {
+            **position,
+            "exit": exit_price,
+            "gross_pnl": gross_pnl,
+            "net_pnl": net_pnl,
+            "exit_fee": exit_fee,
+            "reason": reason,
+            "closed_at": datetime.now(
+                timezone.utc
+            ).isoformat()
+        }
+
+        data["trades"].append(trade)
+
+        if net_pnl < 0:
+            data["consecutive_losses"] += 1
+        else:
+            data["consecutive_losses"] = 0
+
+        del data["positions"][symbol]
+
+        log.info(
+            "PAPER EXIT | %s | %s | "
+            "Reason %s | Net PnL %.2f USDT",
+            symbol,
+            side,
+            reason,
+            net_pnl
+        )
+
+    # --------------------------------------------------------
+    # MANAGE OPEN POSITIONS
+    # --------------------------------------------------------
+
+    def manage_positions(self, prices: dict):
+
+        for symbol, position in list(
             self.state.data["positions"].items()
         ):
 
@@ -591,21 +788,45 @@ class PaperEngine:
             if price is None:
                 continue
 
-            if pos["side"] == "LONG":
+            if position["side"] == "LONG":
 
-                if price <= pos["stop"]:
-                    self.close_position(symbol, pos["stop"], "STOP_LOSS")
+                if price <= position["stop"]:
 
-                elif price >= pos["target"]:
-                    self.close_position(symbol, pos["target"], "TAKE_PROFIT")
+                    self.close_position(
+                        symbol,
+                        position["stop"],
+                        "STOP_LOSS"
+                    )
+
+                elif price >= position["target"]:
+
+                    self.close_position(
+                        symbol,
+                        position["target"],
+                        "TAKE_PROFIT"
+                    )
 
             else:
 
-                if price >= pos["stop"]:
-                    self.close_position(symbol, pos["stop"], "STOP_LOSS")
+                if price >= position["stop"]:
 
-                elif price <= pos["target"]:
-                    self.close_position(symbol, pos["target"], "TAKE_PROFIT")
+                    self.close_position(
+                        symbol,
+                        position["stop"],
+                        "STOP_LOSS"
+                    )
+
+                elif price <= position["target"]:
+
+                    self.close_position(
+                        symbol,
+                        position["target"],
+                        "TAKE_PROFIT"
+                    )
+
+    # --------------------------------------------------------
+    # MAIN CYCLE
+    # --------------------------------------------------------
 
     def cycle(self):
 
@@ -613,7 +834,7 @@ class PaperEngine:
 
         prices = {}
 
-        for symbol in self.c.symbols:
+        for symbol in self.config.symbols:
 
             try:
 
@@ -621,39 +842,68 @@ class PaperEngine:
 
             except Exception as exc:
 
-                log.error("%s ticker error: %s", symbol, exc)
+                log.error(
+                    "%s price error: %s",
+                    symbol,
+                    exc
+                )
 
         self.manage_positions(prices)
 
-        for symbol in self.c.symbols:
+        for symbol in self.config.symbols:
 
             try:
 
-                df4 = self.market.candles(symbol, "4h")
-                df1 = self.market.candles(symbol, "1h")
+                frame_4h = self.market.candles(
+                    symbol,
+                    "4h"
+                )
 
-                bar_time = df1.index[-1].isoformat()
+                frame_1h = self.market.candles(
+                    symbol,
+                    "1h"
+                )
 
-                if (
+                bar_time = frame_1h.index[-1].isoformat()
+
+                previous_bar = (
                     self.state.data["last_processed"].get(symbol)
-                    == bar_time
-                ):
+                )
 
+                if previous_bar == bar_time:
                     continue
 
-                signal = Strategy.signal(df4, df1)
+                signal = Strategy.signal(
+                    frame_4h,
+                    frame_1h
+                )
 
-                self.state.data["last_processed"][symbol] = bar_time
+                self.state.data[
+                    "last_processed"
+                ][symbol] = bar_time
 
                 if signal:
 
-                    self.open_position(symbol, signal)
+                    self.open_position(
+                        symbol,
+                        signal
+                    )
 
-            except Exception as exc:
+                else:
 
-                log.exception("%s processing error: %s", symbol, exc)
+                    log.info(
+                        "%s | No valid signal",
+                        symbol
+                    )
 
-        equity = self.equity(prices)
+            except Exception:
+
+                log.exception(
+                    "%s processing failed",
+                    symbol
+                )
+
+        equity = self.calculate_equity(prices)
 
         self.state.data["equity"] = equity
 
@@ -663,18 +913,17 @@ class PaperEngine:
         )
 
         self.state.data["equity_curve"].append({
-            "time": datetime.now(timezone.utc).isoformat(),
+            "time": datetime.now(
+                timezone.utc
+            ).isoformat(),
             "equity": equity
         })
-
-        self.state.data["equity_curve"] = (
-            self.state.data["equity_curve"][-20000:]
-        )
 
         self.state.save()
 
         log.info(
-            "Cycle complete | Equity %.2f | Cash %.2f | Positions %s",
+            "CYCLE COMPLETE | Equity %.2f | "
+            "Cash %.2f | Open positions %d",
             equity,
             self.state.data["cash"],
             len(self.state.data["positions"])
@@ -682,12 +931,14 @@ class PaperEngine:
 
 
 # ============================================================
-# MAIN
+# ENTRY POINT
 # ============================================================
 
 def main():
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(
+        description="QUANT EDGE Paper Trading"
+    )
 
     parser.add_argument(
         "--mode",
@@ -695,23 +946,30 @@ def main():
         default="paper"
     )
 
-    args = parser.parse_args()
+    parser.parse_args()
 
-    if os.getenv("PAPER_MODE", "true").lower() != "true":
+    if os.getenv("PAPER_MODE", "true").strip().lower() != "true":
 
         raise RuntimeError(
-            "Safety lock: QUANT EDGE supports paper mode only."
+            "Safety lock: only PAPER_MODE=true is supported."
         )
 
     config = Config()
 
     if not config.symbols:
-        raise RuntimeError("No trading symbols configured")
+        raise RuntimeError("No symbols configured")
 
-    if config.risk <= 0 or config.risk > 0.05:
-        raise RuntimeError("Invalid risk configuration")
+    if not 0 < config.risk <= 0.05:
+        raise RuntimeError("Risk must be between 0 and 5%")
 
-    log.info("Starting QUANT EDGE PAPER TRADING")
+    if config.max_positions < 1:
+        raise RuntimeError("MAX_OPEN_POSITIONS must be positive")
+
+    if config.max_leverage <= 0 or config.max_leverage > 3:
+        raise RuntimeError("Maximum leverage must be between 0 and 3")
+
+    log.info("Starting QUANT EDGE")
+    log.info("Mode: PAPER")
     log.info("Exchange: %s", config.exchange_id)
     log.info("Symbols: %s", config.symbols)
 
