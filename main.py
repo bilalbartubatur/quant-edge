@@ -31,7 +31,7 @@ def _f(k, d):
 
 @dataclass(frozen=True)
 class Settings:
-    exchange_id: str = field(default_factory=lambda: os.getenv('EXCHANGE_ID', 'binanceusdm'))
+    exchange_id: str = field(default_factory=lambda: (os.getenv('EXCHANGE_ID') or 'binanceusdm'))
     symbols: tuple[str, ...] = ('BTC/USDT:USDT', 'ETH/USDT:USDT', 'SOL/USDT:USDT')
     timeframe_entry: str = '1h'
     timeframe_regime: str = '4h'
@@ -72,7 +72,7 @@ class Settings:
     mark_price_required: bool = True
     periods_per_year: int = 365
     dsr_significance_level: float = .95
-    state_file: str = field(default_factory=lambda: os.getenv('STATE_FILE', 'state/paper_state.json'))
+    state_file: str = field(default_factory=lambda: (os.getenv('STATE_FILE') or 'state/paper_state.json'))
     telegram_token: str = field(default_factory=lambda: os.getenv('TELEGRAM_BOT_TOKEN', ''))
     telegram_chat_id: str = field(default_factory=lambda: os.getenv('TELEGRAM_CHAT_ID', ''))
 
@@ -164,6 +164,7 @@ class MarketDataFetcher:
     def __init__(self, settings, exchange=None):
         self.s = settings
         if exchange is None:
+            import ccxt
             cls = getattr(ccxt, settings.exchange_id)
             exchange = cls({'enableRateLimit': True, 'options': {'defaultType': 'future'}})
         self.exchange = exchange
