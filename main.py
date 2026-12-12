@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import logging
 import math
@@ -8,6 +10,7 @@ import os
 import sys
 import time
 import uuid
+import zipfile
 from dataclasses import asdict, dataclass, field, replace
 from itertools import combinations
 from pathlib import Path
@@ -296,6 +299,148 @@ class MarketDataFetcher:
         if v is None:
             raise RuntimeError('Exchange did not return mark price')
         return float(v)
+
+
+class BinanceArchiveMarketDataFetcher:
+    """Read-only loader for Binance's official USD-M monthly ZIP archive.
+
+    This avoids the exchange REST API's regional 451 restriction on hosted
+    runners. Every ZIP is SHA-256 checked against its official .CHECKSUM file.
+    Only completed calendar months are used so historical funding is complete.
+    """
+    BASE = "https://data.binance.vision/data/futures/um/monthly"
+
+    def __init__(self, settings, days=450):
+        self.s = settings
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": "quant-edge-research/1.0"})
+        self.end_exclusive = pd.Timestamp.now(tz="UTC").normalize().replace(day=1)
+        self.start = self.end_exclusive - pd.Timedelta(days=int(days) + 20)
+        first_month = self.start.to_period("M").to_timestamp().tz_localize("UTC")
+        last_month = (self.end_exclusive - pd.Timedelta(days=1)).to_period("M").to_timestamp().tz_localize("UTC")
+        self.months = [x.strftime("%Y-%m") for x in pd.date_range(first_month, last_month, freq="MS")]
+        self._cache = {}
+
+    @staticmethod
+    def _base_symbol(symbol):
+        return symbol.split("/")[0] + symbol.split("/")[1].split(":")[0]
+
+    def _download_csv(self, url):
+        response = self.session.get(url, timeout=(15, 120))
+        if response.status_code != 200:
+            raise RuntimeError(f"Archive download failed HTTP {response.status_code}: {url}")
+        checksum_response = self.session.get(url + ".CHECKSUM", timeout=(15, 30))
+        if checksum_response.status_code != 200:
+            raise RuntimeError(f"Archive checksum unavailable HTTP {checksum_response.status_code}: {url}.CHECKSUM")
+        expected = checksum_response.text.strip().split()[0].lower()
+        actual = hashlib.sha256(response.content).hexdigest()
+        if actual != expected:
+            raise RuntimeError(f"SHA-256 mismatch for {url}")
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            csv_names = [n for n in archive.namelist() if n.lower().endswith(".csv")]
+            if len(csv_names) != 1:
+                raise RuntimeError(f"Expected one CSV in {url}, found {len(csv_names)}")
+            with archive.open(csv_names[0]) as stream:
+                raw = pd.read_csv(stream, header=None)
+        if raw.empty:
+            raise RuntimeError(f"Empty archive CSV: {url}")
+        # Binance's official USD-M monthly files include a header row.
+        if pd.isna(pd.to_numeric(raw.iloc[0, 0], errors="coerce")):
+            raw = raw.iloc[1:].reset_index(drop=True)
+        if raw.empty:
+            raise RuntimeError(f"No data rows in archive CSV: {url}")
+        return raw
+
+    def _load_klines(self, symbol, dataset):
+        key = (symbol, dataset, "15m")
+        if key in self._cache:
+            return self._cache[key]
+        base = self._base_symbol(symbol)
+        frames = []
+        for month in self.months:
+            filename = f"{base}-15m-{month}.zip"
+            url = f"{self.BASE}/{dataset}/{base}/15m/{filename}"
+            raw = self._download_csv(url)
+            if raw.shape[1] < 6:
+                raise RuntimeError(f"Malformed kline CSV ({raw.shape[1]} columns): {url}")
+            frame = pd.DataFrame({
+                "open_time": pd.to_numeric(raw.iloc[:, 0], errors="raise"),
+                "open": pd.to_numeric(raw.iloc[:, 1], errors="raise"),
+                "high": pd.to_numeric(raw.iloc[:, 2], errors="raise"),
+                "low": pd.to_numeric(raw.iloc[:, 3], errors="raise"),
+                "close": pd.to_numeric(raw.iloc[:, 4], errors="raise"),
+                "volume": pd.to_numeric(raw.iloc[:, 5], errors="raise"),
+            })
+            frame.index = pd.to_datetime(frame.pop("open_time"), unit="ms", utc=True)
+            frames.append(frame)
+        merged = pd.concat(frames).sort_index()
+        merged = merged[~merged.index.duplicated(keep="last")]
+        merged = merged.loc[(merged.index >= self.start) & (merged.index < self.end_exclusive)]
+        validate_ohlcv(merged, "15m")
+        gaps = check_gaps(merged, "15m")
+        if gaps:
+            raise RuntimeError(f"{symbol} {dataset} 15m archive has {len(gaps)} gaps; refusing to fill")
+        self._cache[key] = merged
+        return merged
+
+    def _load_funding(self, symbol):
+        key = (symbol, "fundingRate")
+        if key in self._cache:
+            return self._cache[key]
+        base = self._base_symbol(symbol)
+        frames = []
+        for month in self.months:
+            filename = f"{base}-fundingRate-{month}.zip"
+            url = f"{self.BASE}/fundingRate/{base}/{filename}"
+            raw = self._download_csv(url)
+            if raw.shape[1] < 3:
+                raise RuntimeError(f"Malformed funding CSV ({raw.shape[1]} columns): {url}")
+            frame = pd.DataFrame({
+                "timestamp": pd.to_numeric(raw.iloc[:, 0], errors="raise"),
+                "rate": pd.to_numeric(raw.iloc[:, 2], errors="raise"),
+            })
+            frame["timestamp"] = pd.to_datetime(frame["timestamp"], unit="ms", utc=True)
+            frame["mark_price"] = 0.0
+            frames.append(frame.set_index("timestamp"))
+        merged = pd.concat(frames).sort_index()
+        merged = merged[~merged.index.duplicated(keep="last")]
+        merged = merged.loc[(merged.index >= self.start) & (merged.index < self.end_exclusive)]
+        check_funding_intervals(merged)
+        if merged.empty:
+            raise RuntimeError(f"No historical funding archive rows for {symbol}")
+        self._cache[key] = merged
+        return merged
+
+    def fetch_ohlcv(self, symbol, timeframe, limit):
+        d15 = self._load_klines(symbol, "klines")
+        if timeframe == "15m":
+            result = d15
+        elif timeframe == "1h":
+            grouped = d15.resample("1h", label="left", closed="left")
+            result = grouped.agg({"open": "first", "high": "max", "low": "min",
+                                  "close": "last", "volume": "sum"})
+            result = result.loc[grouped["close"].count() == 4].dropna()
+            validate_ohlcv(result, "1h")
+            if check_gaps(result, "1h"):
+                raise RuntimeError(f"{symbol} resampled 1h archive contains gaps")
+        else:
+            raise ValueError(f"Archive fetcher does not support {timeframe}")
+        return result.tail(int(limit)).copy()
+
+    def fetch_mark_ohlcv(self, symbol, timeframe, limit):
+        if timeframe != "15m":
+            raise ValueError("Mark archive is loaded at 15m and aligned to entry candles")
+        result = self._load_klines(symbol, "markPriceKlines")
+        return result.tail(int(limit)).copy()
+
+    def fetch_funding_history(self, symbol, since_ms, until_ms=None):
+        result = self._load_funding(symbol)
+        start = pd.to_datetime(int(since_ms), unit="ms", utc=True)
+        result = result.loc[result.index >= start]
+        if until_ms is not None:
+            end = pd.to_datetime(int(until_ms), unit="ms", utc=True)
+            result = result.loc[result.index <= end]
+        return result.copy()
 
 
 # ======================================================================
@@ -739,7 +884,7 @@ class ExecutionSimulator:
         for ts, row in events.iterrows():
             mark = float(row.get('mark_price', 0) or 0)
             if mark <= 0 and isinstance(mark_fallback, pd.DataFrame):
-                known = mark_fallback.loc[mark_fallback.index + pd.Timedelta(hours=1) <= ts]
+                known = mark_fallback.loc[mark_fallback.index + pd.Timedelta(minutes=15) <= ts]
                 if not known.empty:
                     mark = float(known.iloc[-1].close)
             elif mark <= 0 and mark_fallback is not None and not isinstance(mark_fallback, pd.DataFrame):
@@ -1698,11 +1843,12 @@ def main():
         parser.error('--days must be at least 400 to preserve a 365-day holdout plus warmup')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
     settings = Settings()
-    fetcher = MarketDataFetcher(settings)
     if args.mode == 'paper':
+        fetcher = MarketDataFetcher(settings)
         PaperEngine(settings, fetcher).run(args.dry_run)
         return
 
+    fetcher = BinanceArchiveMarketDataFetcher(settings, args.days)
     engine = BacktestEngine(settings, fetcher)
     full = engine.run(args.days, require_funding=not args.allow_missing_funding,
                       require_mark=not args.allow_mark_proxy, _skip_pbo=True)
