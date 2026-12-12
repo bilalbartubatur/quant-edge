@@ -379,7 +379,7 @@ class BinanceArchiveMarketDataFetcher:
         validate_ohlcv(merged, "15m")
         gaps = check_gaps(merged, "15m")
         if gaps:
-            raise RuntimeError(f"{symbol} {dataset} 15m archive has {len(gaps)} gaps; refusing to fill")
+            raise RuntimeError(f"{symbol} {dataset} 15m archive has {len(gaps)} gaps at {gaps[:5]}; refusing to fill")
         self._cache[key] = merged
         return merged
 
