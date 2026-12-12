@@ -376,10 +376,53 @@ class BinanceArchiveMarketDataFetcher:
         merged = pd.concat(frames).sort_index()
         merged = merged[~merged.index.duplicated(keep="last")]
         merged = merged.loc[(merged.index >= self.start) & (merged.index < self.end_exclusive)]
+
+        gaps = check_gaps(merged, "15m")
+        if gaps and dataset == "markPriceKlines":
+            # Repair only from genuine 1m mark-price archive candles, never interpolation
+            # or trade-price proxies. Require all 15 constituent minutes per missing bar.
+            for gap_end_text in gaps:
+                gap_end = pd.Timestamp(gap_end_text)
+                pos = merged.index.get_loc(gap_end)
+                previous = merged.index[pos - 1]
+                step_count = int(round((gap_end - previous).total_seconds() / 900))
+                if step_count < 2 or not np.isclose((gap_end - previous).total_seconds(), step_count * 900):
+                    raise RuntimeError(f"Unrepairable mark-price gap ending {gap_end}")
+                missing_starts = [previous + pd.Timedelta(minutes=15 * n) for n in range(1, step_count)]
+                for missing_start in missing_starts:
+                    month = missing_start.strftime("%Y-%m")
+                    filename_1m = f"{base}-1m-{month}.zip"
+                    url_1m = f"{self.BASE}/markPriceKlines/{base}/1m/{filename_1m}"
+                    raw_1m = self._download_csv(url_1m)
+                    if raw_1m.shape[1] < 6:
+                        raise RuntimeError(f"Malformed 1m mark-price CSV: {url_1m}")
+                    minute = pd.DataFrame({
+                        "open_time": pd.to_numeric(raw_1m.iloc[:, 0], errors="raise"),
+                        "open": pd.to_numeric(raw_1m.iloc[:, 1], errors="raise"),
+                        "high": pd.to_numeric(raw_1m.iloc[:, 2], errors="raise"),
+                        "low": pd.to_numeric(raw_1m.iloc[:, 3], errors="raise"),
+                        "close": pd.to_numeric(raw_1m.iloc[:, 4], errors="raise"),
+                        "volume": pd.to_numeric(raw_1m.iloc[:, 5], errors="raise"),
+                    })
+                    minute.index = pd.to_datetime(minute.pop("open_time"), unit="ms", utc=True)
+                    expected_minutes = pd.date_range(missing_start, periods=15, freq="1min")
+                    segment = minute.reindex(expected_minutes)
+                    if len(segment) != 15 or segment[["open", "high", "low", "close", "volume"]].isna().any().any():
+                        raise RuntimeError(f"Missing constituent 1m mark candles for {symbol} at {missing_start}")
+                    row = pd.DataFrame([{
+                        "open": float(segment.open.iloc[0]),
+                        "high": float(segment.high.max()),
+                        "low": float(segment.low.min()),
+                        "close": float(segment.close.iloc[-1]),
+                        "volume": float(segment.volume.sum()),
+                    }], index=[missing_start])
+                    merged = pd.concat([merged, row]).sort_index()
+                    merged = merged[~merged.index.duplicated(keep="last")]
+
         validate_ohlcv(merged, "15m")
         gaps = check_gaps(merged, "15m")
         if gaps:
-            raise RuntimeError(f"{symbol} {dataset} 15m archive has {len(gaps)} gaps at {gaps[:5]}; refusing to fill")
+            raise RuntimeError(f"{symbol} {dataset} 15m archive still has {len(gaps)} gaps at {gaps[:5]}; refusing to fill")
         self._cache[key] = merged
         return merged
 
