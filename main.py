@@ -1720,7 +1720,12 @@ def main():
     stress_settings = replace(settings, taker_fee=settings.taker_fee * 2,
                               slippage=settings.slippage * 2)
     stress_engine = BacktestEngine(stress_settings, fetcher)
-    stress_engine._loaded = engine._loaded
+    loaded_data, loaded_funding, loaded_marks, loaded_issues = engine._loaded
+    doubled_funding = {
+        symbol: (frame.assign(rate=frame['rate'] * 2) if frame is not None and not frame.empty else frame)
+        for symbol, frame in loaded_funding.items()
+    }
+    stress_engine._loaded = (loaded_data, doubled_funding, loaded_marks, loaded_issues)
     stress = stress_engine.run(args.days, require_funding=not args.allow_missing_funding,
                                require_mark=not args.allow_mark_proxy, _skip_pbo=True,
                                start_time=holdout_start)
@@ -1739,6 +1744,8 @@ def main():
         'live_trading': False,
         'note': 'No parameter optimization is run against the holdout. Full-sample metrics are descriptive; deployment decision must use holdout and stress results.'
     }
+    with open('intraday_backtest.json', 'w', encoding='utf-8') as report_file:
+        json.dump(report, report_file, indent=2, default=str)
     print(json.dumps(report, indent=2, default=str))
     if holdout.get('status') != 'OK' or stress.get('status') != 'OK':
         sys.exit(2)
