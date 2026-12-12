@@ -1174,7 +1174,7 @@ def check_survivorship_and_bias(symbols, data_dict, common_index):
     for sym in symbols:
         d1 = data_dict[sym][0]
         per_sym[sym] = {
-            'total_1h_bars': int(len(d1)),
+            'total_15m_bars': int(len(d1)),
             'synchronized_bars': int(len(common_index)),
             'coverage_pct': float(100.0 * len(common_index) / max(1, len(d1))),
         }
@@ -1362,7 +1362,7 @@ class BacktestEngine:
                     if len(d1) < self.s.warmup_bars + 50 or len(d4) < 100:
                         raise ValueError('Insufficient closed OHLCV history')
                     try:
-                        mk = self.fetcher.fetch_mark_ohlcv(sym, '1h', min(self.s.data_limit, limit + 2)).reindex(d1.index).dropna()
+                        mk = self.fetcher.fetch_mark_ohlcv(sym, '15m', min(self.s.data_limit, limit + 2)).reindex(d1.index).dropna()
                     except Exception as e:
                         if require_mark:
                             raise RuntimeError(f'Mark-price history required but unavailable: {e}')
@@ -1540,7 +1540,7 @@ class BacktestEngine:
         dd = float((eq / eq.cummax() - 1).min()) if len(eq) else 0
         sharpe = float(rets.mean() / rets.std(ddof=1) * np.sqrt(96 * 365)) if len(rets) > 2 and rets.std(ddof=1) > 0 else None
         downside = rets[rets < 0].std(ddof=1)
-        sortino = float(rets.mean() / downside * np.sqrt(24 * self.s.periods_per_year)) if len(rets) > 2 and pd.notna(downside) and downside > 0 else None
+        sortino = float(rets.mean() / downside * np.sqrt(96 * 365)) if len(rets) > 2 and pd.notna(downside) and downside > 0 else None
         gross = sum(x['gross_pnl'] for x in trades)
         fees = sum(x['fees'] for x in trades)
         fund = sum(x['funding'] for x in trades)
@@ -1590,7 +1590,7 @@ class BacktestEngine:
                     'train_samples': len(train_idx),
                     'test_samples': len(test_idx),
                     'net_return_pct': float(((1 + wr).prod() - 1) * 100),
-                    'sharpe_annualized': float(wr.mean() / wstd * np.sqrt(24 * self.s.periods_per_year)) if wstd > 0 else None,
+                    'sharpe_annualized': float(wr.mean() / wstd * np.sqrt(96 * 365)) if wstd > 0 else None,
                 })
             validation['purged_kfold_splits'] = sum(1 for _ in PurgedKFold(5, .01).split(X, ev))
             cpcv = CombinatorialPurgedCV(8, 2, .01)
@@ -1600,7 +1600,7 @@ class BacktestEngine:
             for path in paths:
                 pr = hourly.iloc[path]
                 sd = pr.std(ddof=1)
-                validation['cpcv_path_sharpes'].append(float(pr.mean() / sd * np.sqrt(24 * self.s.periods_per_year)) if sd > 0 else None)
+                validation['cpcv_path_sharpes'].append(float(pr.mean() / sd * np.sqrt(96 * 365)) if sd > 0 else None)
 
         if not _skip_pbo:
             candidate_thresholds = [.20, .24, .28, .32, .36]
@@ -1643,7 +1643,7 @@ class BacktestEngine:
 
         report = {
             'status': 'OK',
-            'period': {'start': str(eq.index[0]), 'end': str(eq.index[-1]), 'bars': len(common)},
+            'period': {'start': str(eq.index[0]), 'end': str(eq.index[-1]), 'bars': len(common) - start_idx},
             'initial_capital': self.s.initial_capital,
             'final_equity': float(cash),
             'net_return_pct': float((cash / self.s.initial_capital - 1) * 100),
@@ -1660,7 +1660,7 @@ class BacktestEngine:
             'funding_net_cost': fund,
             'slippage_cost': slippage_cost,
             'net_pnl': net,
-            'exposure_pct': float(exposure_bars / max(1, len(common) - self.s.warmup_bars) * 100),
+            'exposure_pct': float(exposure_bars / max(1, len(common) - start_idx) * 100),
             'by_symbol': group_report('symbol'),
             'by_side': group_report('side'),
             'by_strategy': group_report('strategy'),
