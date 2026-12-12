@@ -351,6 +351,37 @@ class BinanceArchiveMarketDataFetcher:
             raise RuntimeError(f"No data rows in archive CSV: {url}")
         return raw
 
+    def _load_mark_1m_day(self, base, day):
+        """Load genuine mark-price 1m candles; prefer daily, fall back to monthly."""
+        key = ("markPriceKlines", base, "1m", day)
+        if key in self._cache:
+            return self._cache[key]
+        errors = []
+        candidates = [
+            ("daily", f"{base}-1m-{day}.zip"),
+            ("monthly", f"{base}-1m-{day[:7]}.zip"),
+        ]
+        for period, filename in candidates:
+            url = f"https://data.binance.vision/data/futures/um/{period}/markPriceKlines/{base}/1m/{filename}"
+            try:
+                raw = self._download_csv(url)
+                if raw.shape[1] < 6:
+                    raise RuntimeError(f"Malformed 1m mark-price CSV ({raw.shape[1]} columns)")
+                minute = pd.DataFrame({
+                    "open_time": pd.to_numeric(raw.iloc[:, 0], errors="raise"),
+                    "open": pd.to_numeric(raw.iloc[:, 1], errors="raise"),
+                    "high": pd.to_numeric(raw.iloc[:, 2], errors="raise"),
+                    "low": pd.to_numeric(raw.iloc[:, 3], errors="raise"),
+                    "close": pd.to_numeric(raw.iloc[:, 4], errors="raise"),
+                    "volume": pd.to_numeric(raw.iloc[:, 5], errors="raise"),
+                })
+                minute.index = pd.to_datetime(minute.pop("open_time"), unit="ms", utc=True)
+                minute = minute[~minute.index.duplicated(keep="last")].sort_index()
+                self._cache[key] = minute
+                return minute
+            except Exception as exc:
+                errors.append(f"{period}: {exc}")
+        raise RuntimeError(f"No verified 1m mark-price archive for {base} on {day}: {'; '.join(errors)}")
     def _load_klines(self, symbol, dataset):
         key = (symbol, dataset, "15m")
         if key in self._cache:
@@ -390,25 +421,15 @@ class BinanceArchiveMarketDataFetcher:
                     raise RuntimeError(f"Unrepairable mark-price gap ending {gap_end}")
                 missing_starts = [previous + pd.Timedelta(minutes=15 * n) for n in range(1, step_count)]
                 for missing_start in missing_starts:
-                    month = missing_start.strftime("%Y-%m")
-                    filename_1m = f"{base}-1m-{month}.zip"
-                    url_1m = f"{self.BASE}/markPriceKlines/{base}/1m/{filename_1m}"
-                    raw_1m = self._download_csv(url_1m)
-                    if raw_1m.shape[1] < 6:
-                        raise RuntimeError(f"Malformed 1m mark-price CSV: {url_1m}")
-                    minute = pd.DataFrame({
-                        "open_time": pd.to_numeric(raw_1m.iloc[:, 0], errors="raise"),
-                        "open": pd.to_numeric(raw_1m.iloc[:, 1], errors="raise"),
-                        "high": pd.to_numeric(raw_1m.iloc[:, 2], errors="raise"),
-                        "low": pd.to_numeric(raw_1m.iloc[:, 3], errors="raise"),
-                        "close": pd.to_numeric(raw_1m.iloc[:, 4], errors="raise"),
-                        "volume": pd.to_numeric(raw_1m.iloc[:, 5], errors="raise"),
-                    })
-                    minute.index = pd.to_datetime(minute.pop("open_time"), unit="ms", utc=True)
+                    day = missing_start.strftime("%Y-%m-%d")
+                    minute = self._load_mark_1m_day(base, day)
                     expected_minutes = pd.date_range(missing_start, periods=15, freq="1min")
                     segment = minute.reindex(expected_minutes)
                     if len(segment) != 15 or segment[["open", "high", "low", "close", "volume"]].isna().any().any():
-                        raise RuntimeError(f"Missing constituent 1m mark candles for {symbol} at {missing_start}")
+                        present = int(segment[["open", "high", "low", "close", "volume"]].notna().all(axis=1).sum())
+                        raise RuntimeError(
+                            f"Missing constituent 1m mark candles for {symbol} at {missing_start}: {present}/15 verified minute bars available"
+                        )
                     row = pd.DataFrame([{
                         "open": float(segment.open.iloc[0]),
                         "high": float(segment.high.max()),
