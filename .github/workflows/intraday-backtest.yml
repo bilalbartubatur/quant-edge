@@ -34,6 +34,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Probe Binance public historical archive access
+        run: python scripts/probe_binance_archive.py
+
       - name: Compile and test strategy
         run: |
           python -m py_compile main.py
