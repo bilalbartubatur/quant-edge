@@ -1435,7 +1435,7 @@ class BacktestEngine:
             closed_this_bar = set()
             for sym in list(positions):
                 d1, d4 = data[sym]
-                hist = d1.loc[:t]
+                hist = d1.loc[:t].tail(300)
                 try:
                     atr_now = float(atr(hist).iloc[-1])
                 except Exception:
@@ -1460,16 +1460,17 @@ class BacktestEngine:
                 curve.append({'timestamp': t, 'equity': equity})
                 continue
 
-            open_risk, gross_lev, _ = risk.portfolio_risk({k: vars(v) for k, v in positions.items()}, equity, returns.loc[:t])
+            open_risk, gross_lev, _ = risk.portfolio_risk({k: vars(v) for k, v in positions.items()}, equity, returns.loc[:t].tail(168))
             for sym in self.s.symbols:
                 if bar_ts is None:
                     break
                 if sym in positions or sym in closed_this_bar:
                     continue
                 d1, d4 = data[sym]
-                hist = d1.loc[:t]
+                hist = d1.loc[:t].tail(300)
                 dec_time = t + pd.Timedelta(minutes=15)
-                known4 = d4.loc[d4.index + pd.Timedelta(hours=1) <= dec_time]
+                known_end = d4.index.searchsorted(dec_time - pd.Timedelta(hours=1), side='right')
+                known4 = d4.iloc[max(0, known_end - 300):known_end]
                 if len(known4) < 100:
                     continue
                 cache_key = (sym, t)
@@ -1503,7 +1504,7 @@ class BacktestEngine:
                     continue
                 p = exe.open(sym, sig['side'], nextbar, notion, sig['atr'], sig)
                 positions[sym] = p
-                open_risk, gross_lev, _ = risk.portfolio_risk({k: vars(v) for k, v in positions.items()}, equity, returns.loc[:t])
+                open_risk, gross_lev, _ = risk.portfolio_risk({k: vars(v) for k, v in positions.items()}, equity, returns.loc[:t].tail(168))
             curve.append({'timestamp': t, 'equity': equity})
 
         last = common[-1]
