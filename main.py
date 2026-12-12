@@ -8,7 +8,7 @@ import os
 import sys
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from itertools import combinations
 from pathlib import Path
 from statistics import NormalDist
@@ -33,8 +33,8 @@ def _f(k, d):
 class Settings:
     exchange_id: str = field(default_factory=lambda: (os.getenv('EXCHANGE_ID') or 'binanceusdm'))
     symbols: tuple[str, ...] = ('BTC/USDT:USDT', 'ETH/USDT:USDT', 'SOL/USDT:USDT')
-    timeframe_entry: str = '1h'
-    timeframe_regime: str = '4h'
+    timeframe_entry: str = '15m'
+    timeframe_regime: str = '1h'
     initial_capital: float = field(default_factory=lambda: _f('INITIAL_CAPITAL', 10000))
     risk_per_trade: float = field(default_factory=lambda: _f('RISK_PER_TRADE', .005))
     target_annual_vol: float = .20
@@ -50,12 +50,12 @@ class Settings:
     taker_fee: float = .0005
     maker_fee: float = .0002
     slippage: float = .0003
-    atr_sl_mult: float = 2.2
-    atr_tp_mult: float = 3.5
-    atr_trail_mult: float = 2.5
-    max_holding_bars: int = 120
+    atr_sl_mult: float = 1.8
+    atr_tp_mult: float = 3.0
+    atr_trail_mult: float = 2.0
+    max_holding_bars: int = 96
     entry_threshold: float = .28
-    cooldown_hours: int = 6
+    cooldown_hours: int = 2
     stoploss_guard_trades: int = 3
     stoploss_guard_hours: int = 24
     stoploss_guard_per_side: bool = False
@@ -379,20 +379,34 @@ def half_life_ou(s, window=72):
 class Regime:
     label:str; direction:int; adx:float; atr_pct:float; annual_vol:float; efficiency:float; size_multiplier:float
 class RegimeDetector:
-    def detect(self,df):
-        if len(df)<100: raise ValueError('Insufficient 4H regime history')
-        c=df.close; e20=ema(c,20); e50=ema(c,50); ax,_,_=adx(df); av=atr(df); er=efficiency_ratio(c,20); vol=rolling_vol(c,42,6*24*365)
-        vals=[e20.iloc[-1],e50.iloc[-1],ax.iloc[-1],av.iloc[-1],er.iloc[-1]]
-        if any(v!=v for v in vals): raise ValueError('Regime indicators not ready')
-        direction=1 if c.iloc[-1]>e20.iloc[-1]>e50.iloc[-1] and e20.iloc[-1]>e20.iloc[-4] else (-1 if c.iloc[-1]<e20.iloc[-1]<e50.iloc[-1] and e20.iloc[-1]<e20.iloc[-4] else 0)
-        adxv=float(ax.iloc[-1]); atrpct=float(av.iloc[-1]/c.iloc[-1]); annual=float(vol.iloc[-1]) if vol.iloc[-1]==vol.iloc[-1] else 0.; efficiency=float(er.iloc[-1])
-        if annual>1.25 or atrpct>.045: label='HIGH_VOLATILITY'
-        elif direction and adxv>=20 and efficiency>=.22: label='UPTREND' if direction>0 else 'DOWNTREND'
-        elif adxv<18 and efficiency<.30: label='SIDEWAYS'
-        elif annual<.15: label='LOW_VOLATILITY'
-        else: label='UNCERTAIN'
-        mult={'UPTREND':1.,'DOWNTREND':1.,'SIDEWAYS':.55,'HIGH_VOLATILITY':.35,'LOW_VOLATILITY':.65,'UNCERTAIN':0.}[label]
-        return Regime(label,direction,adxv,atrpct,annual,efficiency,mult)
+    def detect(self, df):
+        if len(df) < 100:
+            raise ValueError('Insufficient completed 1H regime history')
+        close = df.close
+        fast, slow = ema(close, 20), ema(close, 50)
+        ax, _, _ = adx(df)
+        av = atr(df)
+        er = efficiency_ratio(close, 20)
+        vol = rolling_vol(close, 48, 24 * 365)
+        values = [fast.iloc[-1], slow.iloc[-1], ax.iloc[-1], av.iloc[-1], er.iloc[-1], vol.iloc[-1]]
+        if not np.isfinite(values).all():
+            raise ValueError('1H regime indicators are not ready')
+        direction = 1 if close.iloc[-1] > fast.iloc[-1] > slow.iloc[-1] and fast.iloc[-1] > fast.iloc[-4] else (
+            -1 if close.iloc[-1] < fast.iloc[-1] < slow.iloc[-1] and fast.iloc[-1] < fast.iloc[-4] else 0
+        )
+        adx_value = float(ax.iloc[-1])
+        atr_pct = float(av.iloc[-1] / close.iloc[-1])
+        annual_vol = float(vol.iloc[-1])
+        efficiency = float(er.iloc[-1])
+        if annual_vol > 1.75 or atr_pct > 0.035:
+            label, multiplier = 'HIGH_VOLATILITY', 0.0
+        elif direction and adx_value >= 18 and efficiency >= 0.15:
+            label, multiplier = ('UPTREND' if direction > 0 else 'DOWNTREND'), 1.0
+        elif adx_value < 16 and efficiency < 0.20:
+            label, multiplier = 'SIDEWAYS', 0.0
+        else:
+            label, multiplier = 'UNCERTAIN', 0.0
+        return Regime(label, direction, adx_value, atr_pct, annual_vol, efficiency, multiplier)
 
 
 # ======================================================================
@@ -407,131 +421,63 @@ class SignalEngine:
     def _clip(self, x):
         return float(np.clip(x, -20, 20))
 
-    def generate(self, df1h, df4h, regime):
-        if len(df1h) < 250:
-            raise ValueError('Insufficient 1H history; 250 bars required for trailing forecast calibration')
-        c = df1h.close
-        price = float(c.iloc[-1])
-        a = atr(df1h)
-        ax, dp, dm = adx(df1h)
-        rv = rsi(c)
-        av = float(a.iloc[-1])
-        rsi_v = float(rv.iloc[-1])
-        adx_v = float(ax.iloc[-1])
-        if not np.isfinite([price, av, rsi_v, adx_v]).all() or av <= 0:
-            raise ValueError('Invalid signal indicators')
+    def generate(self, df15m, df1h, regime):
+        if len(df15m) < 120 or len(df1h) < 100:
+            raise ValueError('Insufficient closed 15m/1h history')
+        if regime.label not in ('UPTREND', 'DOWNTREND') or regime.direction == 0:
+            return {'side': 'NO_TRADE', 'score': 0.0, 'forecast': 0.0, 'atr': float('nan'),
+                    'strategy': 'NO_TRADE', 'reason': f'No directional 1H regime: {regime.label}'}
 
-        # Trend forecast: EWMAC & EMA slope normalized by recent volatility, scaled/clipped to [-20, 20].
-        efast = ema(c, 20)
-        eslow = ema(c, 50)
-        ema_slope_series = ((efast - eslow) / c) / (c.pct_change().rolling(48).std() * np.sqrt(24)).replace(0, np.nan)
-        trend_raw_series = .5 * ema_slope_series + .5 * ewmac(c, 16, 64)
-        trend_raw = float(trend_raw_series.iloc[-1])
-        trend_abs = float(trend_raw_series.abs().rolling(720, min_periods=100).mean().iloc[-1])
-        trend = self._clip(trend_raw * 10 / max(trend_abs, 1e-6))
+        close = df15m.close
+        atr_value = float(atr(df15m, 14).iloc[-1])
+        adx_value = float(adx(df15m, 14)[0].iloc[-1])
+        ema_fast = float(ema(close, 9).iloc[-1])
+        ema_slow = float(ema(close, 21).iloc[-1])
+        delta = close.diff()
+        avg_up = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+        avg_down = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+        rs = avg_up / avg_down.replace(0, np.nan)
+        rsi_value = float((100 - 100 / (1 + rs)).iloc[-1])
+        previous_high = float(df15m.high.iloc[-21:-1].max())
+        previous_low = float(df15m.low.iloc[-21:-1].min())
+        volume_mean = float(df15m.volume.rolling(20).mean().shift(1).iloc[-1])
+        volume_ratio = float(df15m.volume.iloc[-1] / volume_mean) if volume_mean > 0 else 0.0
+        price = float(close.iloc[-1])
 
-        # 12/48 bar normalized momentum; forecast scaling uses trailing history only.
-        mom1 = float(c.iloc[-1] / c.iloc[-13] - 1)
-        mom4 = float(df4h.close.iloc[-1] / df4h.close.iloc[-4] - 1)
-        mom_raw_series = (c / c.shift(12) - 1) / (c.pct_change().rolling(48).std() * np.sqrt(12)).replace(0, np.nan)
-        mom_raw = float(mom_raw_series.iloc[-1])
-        mom_abs = float(mom_raw_series.abs().rolling(720, min_periods=100).mean().iloc[-1])
-        momentum = self._clip(mom_raw * 10 / max(mom_abs, 1e-6))
-
-        mom4_std = df4h.close.pct_change().rolling(30).std().iloc[-1]
-        mom4_scale = max(float(mom4_std) * 2 if np.isfinite(mom4_std) else 0., 1e-5)
-        mtf = self._clip((mom4 / mom4_scale) * 4)
-
-        # Structure and volume confirmation.
-        hh = float(df1h.high.iloc[-1]) >= float(df1h.high.iloc[-21:-1].max())
-        ll = float(df1h.low.iloc[-1]) <= float(df1h.low.iloc[-21:-1].min())
-        prev_high = float(df1h.high.iloc[-21:-1].max())
-        prev_low = float(df1h.low.iloc[-21:-1].min())
-        hl = float(df1h.low.iloc[-1]) > prev_low
-        lh = float(df1h.high.iloc[-1]) < prev_high
-        structure = 6.0 if hh and hl else (-6.0 if ll and lh else (2.0 if hh else (-2.0 if ll else 0.)))
-        mom_prev_series = (c.shift(1) / c.shift(13) - 1) / (c.pct_change().rolling(48).std().shift(1) * np.sqrt(12)).replace(0, np.nan)
-        accel = float(mom_raw_series.iloc[-1] - mom_prev_series.iloc[-1]) if np.isfinite(mom_prev_series.iloc[-1]) else 0.
-        acceleration = self._clip(accel * 3)
-        vmean = float(df1h.volume.rolling(20).mean().shift(1).iloc[-1])
-        vratio = float(df1h.volume.iloc[-1] / vmean) if vmean > 0 else 1.
-        volume_confirm = float(np.clip((vratio - 1) * 5, -3, 3))
-        trend_forecast = self._clip(.30 * trend + .22 * momentum + .18 * mtf + .12 * structure + .08 * acceleration + .10 * volume_confirm)
-
-        # Mean reversion forecast: only active in sideways regime; checks OU half-life & Bollinger/RSI turn.
-        z = float(zscore(c, 30).iloc[-1])
-        bb_mid = float(c.rolling(30).mean().iloc[-1])
-        bb_std = float(c.rolling(30).std(ddof=0).iloc[-1])
-        bb_lower = bb_mid - 2 * bb_std
-        bb_upper = bb_mid + 2 * bb_std
-        rsi_series = rv
-        mr_series = -zscore(c, 30) * 5 + (rsi_series - 50) * -.12 + np.sign(rsi_series - rsi_series.shift(1)) * 1.5
-        mr_raw = float(mr_series.iloc[-1])
-        mr_abs = float(mr_series.abs().rolling(720, min_periods=100).mean().iloc[-1])
-        meanrev = self._clip(mr_raw * 10 / max(mr_abs, 1e-6))
-        ou_hl = half_life_ou(c, window=72)
-
-        # Entry extension penalty and ADX/DI alignment.
-        extension = abs(price - float(efast.iloc[-1])) / av
-        di_direction = 1 if float(dp.iloc[-1]) > float(dm.iloc[-1]) else -1
-
-        if regime.label == 'SIDEWAYS':
-            forecast = meanrev
-            strategy = 'MEAN_REVERSION'
-            mr_ok = (price < bb_lower and rsi_v > float(rv.iloc[-2])) or (price > bb_upper and rsi_v < float(rv.iloc[-2]))
-            ou_stationary = np.isfinite(ou_hl) and 1.0 <= ou_hl <= 72.0
-            entry_quality = (.8 if mr_ok else .1) * (1.0 if ou_stationary else 0.5)
-            if not mr_ok:
-                forecast *= .25
-            if not ou_stationary:
-                forecast *= .5
-        elif regime.label in ('UPTREND', 'DOWNTREND'):
-            forecast = trend_forecast
-            strategy = 'TREND_MOMENTUM'
-            extension_quality = float(np.clip(1 - max(0., extension - 1.) / 3., 0., 1.))
-            volume_quality = float(np.clip(vratio / 1.5, 0., 1.))
-            alignment_quality = 1. if np.sign(mom4) == regime.direction else 0.
-            adx_quality = float(np.clip((adx_v - 15.) / 25., 0., 1.))
-            entry_quality = .30 * extension_quality + .20 * volume_quality + .30 * alignment_quality + .20 * adx_quality
-            if np.sign(forecast) != regime.direction:
-                forecast *= .25
-            if di_direction != regime.direction:
-                forecast *= .65
-            if extension > 2.5:
-                forecast *= max(.15, 1 - (extension - 2.5) * .25)
-            if np.sign(mom4) != regime.direction:
-                forecast *= .5
-            forecast *= .5 + .5 * entry_quality
+        values = [atr_value, adx_value, ema_fast, ema_slow, rsi_value, volume_ratio, price]
+        if not np.isfinite(values).all() or atr_value <= 0:
+            raise ValueError('Invalid 15m entry indicators')
+        if adx_value < 16 or volume_ratio < 0.90:
+            side = 'NO_TRADE'
+        elif regime.direction > 0 and price > previous_high and ema_fast > ema_slow and 50 <= rsi_value <= 82:
+            side = 'LONG'
+        elif regime.direction < 0 and price < previous_low and ema_fast < ema_slow and 18 <= rsi_value <= 50:
+            side = 'SHORT'
         else:
-            forecast = 0.
-            strategy = 'NO_TRADE'
-            entry_quality = 0.
-
-        score = float(np.clip(forecast / 20, -1, 1))
-        side = 'LONG' if score >= self.entry_threshold else ('SHORT' if score <= -self.entry_threshold else 'NO_TRADE')
-        if regime.label in ('HIGH_VOLATILITY', 'UNCERTAIN'):
             side = 'NO_TRADE'
 
+        score = 0.5 if side == 'LONG' else (-0.5 if side == 'SHORT' else 0.0)
+        momentum_1h = float(df1h.close.iloc[-1] / df1h.close.iloc[-4] - 1)
         return {
             'side': side,
             'score': score,
-            'forecast': float(forecast),
-            'trend_strength': float(abs(trend_forecast) / 20),
-            'entry_quality': float(entry_quality),
-            'atr': av,
-            'strategy': strategy,
-            'rsi': rsi_v,
-            'adx': adx_v,
-            'momentum_1h': mom1,
-            'momentum_4h': mom4,
-            'momentum_acceleration': acceleration,
-            'trend_forecast': trend_forecast,
-            'mean_reversion_forecast': meanrev,
-            'zscore': z,
-            'ou_half_life': float(ou_hl) if np.isfinite(ou_hl) else None,
-            'volume_ratio': vratio,
-            'extension_atr': extension,
-            'reason': f'{strategy}; regime={regime.label}; forecast={forecast:.2f}; 1h/4h momentum={mom1:.3%}/{mom4:.3%}',
+            'forecast': score * 20,
+            'trend_strength': min(1.0, adx_value / 40.0),
+            'entry_quality': min(1.0, volume_ratio / 1.5),
+            'atr': atr_value,
+            'strategy': '1H_TREND_15M_DONCHIAN_BREAKOUT',
+            'rsi': rsi_value,
+            'adx': adx_value,
+            'momentum_1h': momentum_1h,
+            'momentum_4h': momentum_1h,
+            'momentum_acceleration': 0.0,
+            'trend_forecast': score * 20,
+            'mean_reversion_forecast': 0.0,
+            'zscore': 0.0,
+            'ou_half_life': None,
+            'volume_ratio': volume_ratio,
+            'extension_atr': abs(price - ema_fast) / atr_value,
+            'reason': f'1H {regime.label}; 15m Donchian-20 breakout; ADX={adx_value:.1f}; volume={volume_ratio:.2f}x',
         }
 
 
@@ -1272,14 +1218,14 @@ class PaperEngine:
 
         for sym in self.s.symbols:
             try:
-                raw1 = self.fetcher.fetch_ohlcv(sym, '1h', 900)
-                raw4 = self.fetcher.fetch_ohlcv(sym, '4h', 400)
-                raw_mark = self.fetcher.fetch_mark_ohlcv(sym, '1h', 900)
-                d1 = only_closed(raw1, '1h', now)
-                d4 = only_closed(raw4, '4h', now)
-                dm = only_closed(raw_mark, '1h', now)
+                raw1 = self.fetcher.fetch_ohlcv(sym, '15m', 1600)
+                raw4 = self.fetcher.fetch_ohlcv(sym, '1h', 400)
+                raw_mark = self.fetcher.fetch_mark_ohlcv(sym, '15m', 1600)
+                d1 = only_closed(raw1, '15m', now)
+                d4 = only_closed(raw4, '1h', now)
+                dm = only_closed(raw_mark, '15m', now)
                 if len(d1) < 150 or len(d4) < 100 or len(dm) < 150:
-                    raise ValueError('Not enough closed trade/mark candles')
+                    raise ValueError('Not enough closed 15m trade/mark or 1h regime candles')
                 bar = d1.iloc[-1]
                 ts = str(bar.name)
                 markbar = dm.loc[bar.name] if bar.name in dm.index else None
@@ -1331,7 +1277,7 @@ class PaperEngine:
                 continue
             try:
                 d1, d4, _ = cached_bars[sym]
-                if len(d1) < 250 or len(d4) < 100:
+                if len(d1) < 120 or len(d4) < 100:
                     continue
                 ts = str(d1.index[-1])
                 if state.last_processed_bar.get(sym) != ts:
@@ -1399,10 +1345,10 @@ class BacktestEngine:
         self._loaded = None
         self._signal_cache = {}
 
-    def run(self, days=365, require_funding=None, require_mark=None, _threshold=None, _skip_pbo=False):
+    def run(self, days=450, require_funding=None, require_mark=None, _threshold=None, _skip_pbo=False, start_time=None):
         require_funding = self.s.funding_required if require_funding is None else require_funding
         require_mark = self.s.mark_price_required if require_mark is None else require_mark
-        limit = min(self.s.data_limit, int(days * 24) + self.s.warmup_bars + 5)
+        limit = min(self.s.data_limit, int(days * 96) + self.s.warmup_bars + 5)
         if self._loaded is None:
             data = {}
             funding = {}
@@ -1411,8 +1357,8 @@ class BacktestEngine:
             since = int((pd.Timestamp.now(tz='UTC') - pd.Timedelta(days=days + 30)).timestamp() * 1000)
             for sym in self.s.symbols:
                 try:
-                    d1 = only_closed(self.fetcher.fetch_ohlcv(sym, '1h', limit), '1h')
-                    d4 = only_closed(self.fetcher.fetch_ohlcv(sym, '4h', min(self.s.data_limit, int(days * 6) + 200)), '4h')
+                    d1 = only_closed(self.fetcher.fetch_ohlcv(sym, '15m', limit), '15m')
+                    d4 = only_closed(self.fetcher.fetch_ohlcv(sym, '1h', min(self.s.data_limit, int(days * 24) + 200)), '1h')
                     if len(d1) < self.s.warmup_bars + 50 or len(d4) < 100:
                         raise ValueError('Insufficient closed OHLCV history')
                     try:
@@ -1470,7 +1416,13 @@ class BacktestEngine:
         exposure_bars = 0
         returns = pd.DataFrame({s: data[s][0].close.pct_change() for s in self.s.symbols}).reindex(common)
 
-        for i in range(self.s.warmup_bars, len(common)):
+        start_idx = self.s.warmup_bars
+        if start_time is not None:
+            start_time = pd.Timestamp(start_time)
+            if start_time.tzinfo is None:
+                start_time = start_time.tz_localize('UTC')
+            start_idx = max(start_idx, int(common.searchsorted(start_time)))
+        for i in range(start_idx, len(common)):
             t = common[i]
             bar_ts = common[i + 1] if i + 1 < len(common) else None
             current_bars = {s: data[s][0].loc[t] for s in self.s.symbols}
@@ -1516,8 +1468,8 @@ class BacktestEngine:
                     continue
                 d1, d4 = data[sym]
                 hist = d1.loc[:t]
-                dec_time = t + pd.Timedelta(hours=1)
-                known4 = d4.loc[d4.index + pd.Timedelta(hours=4) <= dec_time]
+                dec_time = t + pd.Timedelta(minutes=15)
+                known4 = d4.loc[d4.index + pd.Timedelta(hours=1) <= dec_time]
                 if len(known4) < 100:
                     continue
                 cache_key = (sym, t)
@@ -1556,7 +1508,7 @@ class BacktestEngine:
 
         last = common[-1]
         for sym, p in list(positions.items()):
-            exe.apply_funding(p, funding[sym], last + pd.Timedelta(hours=1), mark_fallback=marks[sym])
+            exe.apply_funding(p, funding[sym], last + pd.Timedelta(minutes=15), mark_fallback=marks[sym])
             raw_exit = float(marks[sym].loc[last].close)
             fill = exe.slip(raw_exit, p.side, False)
             exit_slippage = abs(fill - raw_exit) * p.qty
@@ -1586,7 +1538,7 @@ class BacktestEngine:
         years = max((eq.index[-1] - eq.index[0]).total_seconds() / 31557600, 1 / 365)
         cagr = (cash / self.s.initial_capital) ** (1 / years) - 1 if cash > 0 else -1
         dd = float((eq / eq.cummax() - 1).min()) if len(eq) else 0
-        sharpe = float(rets.mean() / rets.std(ddof=1) * np.sqrt(24 * self.s.periods_per_year)) if len(rets) > 2 and rets.std(ddof=1) > 0 else None
+        sharpe = float(rets.mean() / rets.std(ddof=1) * np.sqrt(96 * 365)) if len(rets) > 2 and rets.std(ddof=1) > 0 else None
         downside = rets[rets < 0].std(ddof=1)
         sortino = float(rets.mean() / downside * np.sqrt(24 * self.s.periods_per_year)) if len(rets) > 2 and pd.notna(downside) and downside > 0 else None
         gross = sum(x['gross_pnl'] for x in trades)
@@ -1609,8 +1561,8 @@ class BacktestEngine:
 
         daily = eq.resample('1D').last().dropna().pct_change().dropna()
         btc_close = data[self.s.symbols[0]][0].close
-        btc_vol = btc_close.pct_change().rolling(48).std()
-        tb = triple_barrier(btc_close, btc_vol, pt=2., sl=2., max_holding=24)
+        btc_vol = btc_close.pct_change().rolling(96).std()
+        tb = triple_barrier(btc_close, btc_vol, pt=2., sl=2., max_holding=96)
         hourly = eq.pct_change().dropna()
         X = hourly.to_frame('portfolio_return')
         validation = {
@@ -1714,7 +1666,7 @@ class BacktestEngine:
             'by_strategy': group_report('strategy'),
             'validation': validation,
             'assumptions': {
-                'execution': 'next 1H open; adverse slippage; taker fees',
+                'execution': 'next 15m open after closed 15m signal; completed 1h regime; adverse slippage; taker fees',
                 'same_bar': 'conservative stop-first; mark-price OHLC used for liquidation' if not any('mark-price' in x for x in issues) else 'trade OHLCV proxy used for liquidation; NOT true mark-price validation',
                 'liquidation': 'isolated-margin approximation using exchange tier MMR and accumulated funding; not full exchange ADL/insurance engine',
                 'funding': 'historical funding events charged only when position open at event timestamp' if not any('funding omitted' in x for x in issues) else 'funding unavailable/omitted by explicit override; results are not full-cost perpetual results',
@@ -1729,20 +1681,68 @@ class BacktestEngine:
 # main.py
 # ======================================================================
 def main():
- try:
-  from dotenv import load_dotenv;load_dotenv()
- except Exception:pass
- p=argparse.ArgumentParser(description='QUANT EDGE — crypto perpetual paper system (no live orders)')
- p.add_argument('--mode',choices=['paper','backtest'],default='paper');p.add_argument('--days',type=int,default=365)
- p.add_argument('--dry-run',action='store_true');p.add_argument('--allow-missing-funding',action='store_true');p.add_argument('--allow-mark-proxy',action='store_true')
- a=p.parse_args()
- if a.mode=='backtest' and a.days<30: p.error('--days must be at least 30 for meaningful validation')
- logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s %(message)s')
- s=Settings();fetcher=MarketDataFetcher(s)
- if a.mode=='paper':PaperEngine(s,fetcher).run(a.dry_run)
- else:
-  report=BacktestEngine(s,fetcher).run(a.days,require_funding=not a.allow_missing_funding,require_mark=not a.allow_mark_proxy)
-  report.pop('_hourly_returns',None)
-  print(json.dumps(report,indent=2,default=str))
-  if report.get('status')!='OK':sys.exit(2)
-if __name__=='__main__':main()
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except Exception:
+        pass
+    parser = argparse.ArgumentParser(description='QUANT EDGE — intraday paper/backtest only; no live orders')
+    parser.add_argument('--mode', choices=['paper', 'backtest'], default='paper')
+    parser.add_argument('--days', type=int, default=450, help='History days; 450d keeps the last 365d as holdout')
+    parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--allow-missing-funding', action='store_true')
+    parser.add_argument('--allow-mark-proxy', action='store_true')
+    args = parser.parse_args()
+    if args.mode == 'backtest' and args.days < 400:
+        parser.error('--days must be at least 400 to preserve a 365-day holdout plus warmup')
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
+    settings = Settings()
+    fetcher = MarketDataFetcher(settings)
+    if args.mode == 'paper':
+        PaperEngine(settings, fetcher).run(args.dry_run)
+        return
+
+    engine = BacktestEngine(settings, fetcher)
+    full = engine.run(args.days, require_funding=not args.allow_missing_funding,
+                      require_mark=not args.allow_mark_proxy, _skip_pbo=True)
+    if full.get('status') != 'OK':
+        print(json.dumps(full, indent=2, default=str))
+        sys.exit(2)
+    loaded, funding, marks, _issues = engine._loaded
+    common = loaded[settings.symbols[0]][0].index
+    for symbol in settings.symbols[1:]:
+        common = common.intersection(loaded[symbol][0].index)
+    common = common.sort_values()
+    holdout_start = common[-1] - pd.Timedelta(days=365)
+    holdout = engine.run(args.days, require_funding=not args.allow_missing_funding,
+                         require_mark=not args.allow_mark_proxy, _skip_pbo=True,
+                         start_time=holdout_start)
+    stress_settings = replace(settings, taker_fee=settings.taker_fee * 2,
+                              slippage=settings.slippage * 2)
+    stress_engine = BacktestEngine(stress_settings, fetcher)
+    stress_engine._loaded = engine._loaded
+    stress = stress_engine.run(args.days, require_funding=not args.allow_missing_funding,
+                               require_mark=not args.allow_mark_proxy, _skip_pbo=True,
+                               start_time=holdout_start)
+    report = {
+        'system': '1H trend regime + 15m Donchian breakout intraday',
+        'timeframes': {'regime': '1h', 'entry_execution': '15m'},
+        'symbols': list(settings.symbols),
+        'initial_capital_usdt': settings.initial_capital,
+        'holdout_start': str(holdout_start),
+        'full_sample_including_holdout': full,
+        'untouched_last_365d_holdout': holdout,
+        'holdout_2x_fee_and_slippage': stress,
+        'acceptance_reference': {'2x_cost_profit_factor_min': 1.3,
+                                 'max_drawdown_pct_max': 8.0,
+                                 'minimum_trades': 100},
+        'live_trading': False,
+        'note': 'No parameter optimization is run against the holdout. Full-sample metrics are descriptive; deployment decision must use holdout and stress results.'
+    }
+    print(json.dumps(report, indent=2, default=str))
+    if holdout.get('status') != 'OK' or stress.get('status') != 'OK':
+        sys.exit(2)
+
+
+if __name__ == '__main__':
+    main()
