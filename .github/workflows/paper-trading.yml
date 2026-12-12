@@ -4,7 +4,7 @@ name: QUANT EDGE Paper Trading
 on:
   workflow_dispatch:
   schedule:
-    - cron: "7 * * * *"
+    - cron: "*/15 * * * *"
 
 permissions:
   contents: read
